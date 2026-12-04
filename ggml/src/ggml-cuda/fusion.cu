@@ -161,8 +161,10 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     bool use_mul_mat_vec_q = ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]) && !bad_padding_clear &&
                              (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && dst->type == GGML_TYPE_F32;
 
-    // fusion is not universally faster on Pascal
-    if (cc < GGML_CUDA_CC_VOLTA) {
+    // fusion is not universally faster on Pascal, but it is for Qwen4 decode on the P40 (+4% tg);
+    // on by default for cc 6.x, opt out with GGML_CUDA_PASCAL_NO_MMVQ_FUSION=1
+    static const bool pascal_mmvq_fusion = getenv("GGML_CUDA_PASCAL_NO_MMVQ_FUSION") == nullptr;
+    if (cc < GGML_CUDA_CC_VOLTA && !(pascal_mmvq_fusion && cc >= GGML_CUDA_CC_PASCAL)) {
         return false;
     }
     //we only support fusion for ncols_dst = 1

@@ -483,11 +483,17 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
 #endif
 }
 
+#ifndef MMVQ_PASCAL_SMALLK_RPB
+#define MMVQ_PASCAL_SMALLK_RPB 4
+#endif
+
 static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool small_k = false, bool halve_iters = false) {
     if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_DP4A) {
         // Pascal cc 6.1/6.2 decode is bandwidth-bound on small SMs: 2 warps beat 4 for single-token.
         if (table_id == MMVQ_PARAMETERS_PASCAL_DP4A && ncols_dst == 1) {
-            return 2;
+            // small K: one warp already covers the whole row, so extra warps would sit idle;
+            // use one warp per block and give each thread several rows instead (see calc_rows_per_block)
+            return small_k ? 1 : 2;
         }
         switch (ncols_dst) {
             case 1:
@@ -655,7 +661,7 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
         switch (ncols_dst) {
             case 1:
                 if (small_k) {
-                    return nwarps;
+                    return table_id == MMVQ_PARAMETERS_PASCAL_DP4A ? MMVQ_PASCAL_SMALLK_RPB : nwarps;
                 }
                 if (table_id == MMVQ_PARAMETERS_GB10) {
                     return type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_S ? 2 : 1;

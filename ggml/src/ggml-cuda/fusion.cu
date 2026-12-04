@@ -1920,6 +1920,64 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
     return n - 1;
 }
 
+// relative-position table: PAD(bias, rows) -> MUL_MAT(., r) -> RESHAPE(sinks) -> SUB
+static int ggml_cuda_try_fuse_rel_table(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static constexpr ggml_op ops[] = { GGML_OP_PAD, GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_SUB };
+    constexpr int n = sizeof(ops)/sizeof(ops[0]);
+
+    if (getenv("GGML_REL_TABLE_OFF") || i + n > cgraph->n_nodes) {
+        return 0;
+    }
+    for (int k = 0; k < n; ++k) {
+        if (cgraph->nodes[i + k]->op != ops[k]) {
+            return 0;
+        }
+    }
+
+    ggml_tensor ** nd = cgraph->nodes + i;
+    const ggml_tensor * pad = nd[0];
+    const ggml_tensor * mm  = nd[1];
+    const ggml_tensor * rs  = nd[2];
+    ggml_tensor *       dst = nd[3];
+    const ggml_tensor * w   = pad->src[0];
+    const ggml_tensor * r   = mm->src[1];
+    const ggml_tensor * s   = rs->src[0];
+
+    if (mm->src[0] != pad || dst->src[0] != mm || dst->src[1] != rs) {
+        return 0;
+    }
+    // zero padding of the rows only, at the end
+    for (int k = 0; k < 9; ++k) {
+        if (k != 3 && ggml_get_op_params_i32(pad, k) != 0) {
+            return 0;
+        }
+    }
+    for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{ w, r, s, mm, dst }) {
+        if (t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float) || t->ne[3] != 1) {
+            return 0;
+        }
+    }
+    if (w->ne[2] != 1 || w->ne[0] > GGML_CUDA_REL_TABLE_MAX_K || pad->ne[1] != w->ne[1] + ggml_get_op_params_i32(pad, 3) ||
+        r->ne[0] != w->ne[0] || !ggml_are_same_shape(mm, dst) || !ggml_is_contiguous(dst) ||
+        mm->ne[0] != pad->ne[1] || mm->ne[1] != r->ne[1] || mm->ne[2] != r->ne[2] ||
+        rs->ne[0] != 1 || rs->ne[1] != dst->ne[1] || rs->ne[2] != dst->ne[2] ||
+        dst->ne[1] > 65535 || dst->ne[2] > 65535) {
+        return 0;
+    }
+
+    // the RESHAPE is a view of the sinks, which are computed outside the subgraph, so it is left out of the check
+    static constexpr ggml_op sub_ops[] = { GGML_OP_PAD, GGML_OP_MUL_MAT, GGML_OP_SUB };
+    const int idxs[] = { i, i + 1, i + 3 };
+    const int outs[] = { i + n - 1 };
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 3, sub_ops, outs, 1) || !ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, outs, 1) ||
+        ggml_cuda_tensors_overlap(dst, r) || ggml_cuda_tensors_overlap(dst, s) || ggml_cuda_tensors_overlap(dst, w)) {
+        return 0;
+    }
+
+    ggml_cuda_op_rel_table(*cuda_ctx, w, r, rs, dst);
+    return n - 1;
+}
+
 static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     switch (cgraph->nodes[i]->op) {
         case GGML_OP_CONCAT:
@@ -1937,6 +1995,8 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
             return ggml_cuda_try_fuse_l2_clip(cuda_ctx, cgraph, i);
         case GGML_OP_SCALE:
             return ggml_cuda_try_fuse_situ(cuda_ctx, cgraph, i);
+        case GGML_OP_PAD:
+            return ggml_cuda_try_fuse_rel_table(cuda_ctx, cgraph, i);
         default:
             return 0;
     }

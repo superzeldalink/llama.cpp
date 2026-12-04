@@ -5129,6 +5129,42 @@ struct test_loop_ctrl : public test_case {
     }
 };
 
+struct test_rel_table : public test_case {
+    const int64_t K, E, H, T;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "REL_TABLE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR4(K, E, H, T);
+    }
+
+    test_rel_table(int64_t K = 16, int64_t E = 1024, int64_t H = 24, int64_t T = 3) : K(K), E(E), H(H), T(T) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, E);
+        ggml_tensor * r = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, H, T);
+        ggml_tensor * s = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, T);
+        ggml_set_name(r, "r");
+        ggml_set_name(s, "s");
+
+        ggml_tensor * table = ggml_mul_mat(ctx, ggml_pad(ctx, w, 0, 1, 0, 0), r);
+        ggml_tensor * out   = ggml_sub(ctx, table, ggml_reshape_3d(ctx, s, 1, H, T));
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -0.5f, 0.5f);
+        }
+    }
+};
+
 struct test_snake_fuse : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;   // [T, C, D2, D3]
@@ -12138,8 +12174,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     for (int64_t T : { 1, 4, 8 }) {
         test_cases.emplace_back(new test_loop_ctrl(2304, 64, T));
+        test_cases.emplace_back(new test_rel_table(16, 1024, 24, T));
     }
     test_cases.emplace_back(new test_loop_ctrl(256, 40, 3));
+    for (int64_t T : { 1, 2, 3, 7 }) {
+        test_cases.emplace_back(new test_rel_table(16, 1024, 24, T));
+    }
+    test_cases.emplace_back(new test_rel_table(6, 37, 5, 3));
 
     test_cases.emplace_back(new test_dsv4_hc_comb(1, 1));
     test_cases.emplace_back(new test_dsv4_hc_comb(17, 4));
@@ -15445,6 +15486,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+    // inkling2 decode shapes
+    for (int64_t T : { 1, 3 }) {
+        test_cases.emplace_back(new test_loop_ctrl(2304, 64, T));
+        test_cases.emplace_back(new test_rel_table(16, 1024, 24, T));
+        test_cases.emplace_back(new test_depth_mix(2304, 12, 1, T));
+        test_cases.emplace_back(new test_depth_mix(2304, 5, 3, T, true));
+        for (int64_t m : { 3072, 1024, 384, 2304 }) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, T, 2304, {1, 1}, {1, 1}));
+        }
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8576, T, 2304, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 128, 8, false, 2304, T, 2304));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 128, 8, false, 2304, T, 1152));
+    }
 
     test_cases.emplace_back(new test_timestep_embedding());
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));

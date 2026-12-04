@@ -50,6 +50,12 @@ void ggml_cuda_op_short_conv(ggml_backend_cuda_context & ctx, const ggml_cuda_sh
 void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * stack, const ggml_tensor * cur,
         bool norm_cur, float eps, const ggml_tensor * query, float scale, ggml_tensor * dst);
 
+// relative-position table: dst[e, h, t] = (e < E ? sum_k w[k, e]*r[k, h, t] : 0) - s[h, t], with E = w->ne[1] and dst->ne[0] >= E
+// (PAD of the bias rows -> MUL_MAT -> SUB of the per-query sink)
+#define GGML_CUDA_REL_TABLE_MAX_K 32
+void ggml_cuda_op_rel_table(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * r,
+        const ggml_tensor * s, ggml_tensor * dst);
+
 // loop controller: gate = w_down . [rms_norm(cur); rms_norm(msg)], dst = cur - tanh(w_forget . gate)*cur + tanh(w_gain . gate)*msg
 void ggml_cuda_op_loop_ctrl(ggml_backend_cuda_context & ctx, const ggml_tensor * cur, const ggml_tensor * msg, float eps,
         const ggml_tensor * w_down, const ggml_tensor * w_gain, const ggml_tensor * w_forget, ggml_tensor * gate, ggml_tensor * dst);

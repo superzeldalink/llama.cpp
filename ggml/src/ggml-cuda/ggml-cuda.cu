@@ -3514,7 +3514,10 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
 
     if (graph->instances.empty()) {
-        if (ggml_cuda_info().devices[cuda_ctx->device].cc < GGML_CUDA_CC_VOLTA) {
+        // Pascal (cc 6.x) supports CUDA graphs; enable them there unless GGML_CUDA_PASCAL_NO_GRAPHS is set
+        static const bool pascal_no_graphs = getenv("GGML_CUDA_PASCAL_NO_GRAPHS") != nullptr;
+        const int graph_cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+        if (graph_cc < GGML_CUDA_CC_PASCAL || (graph_cc < GGML_CUDA_CC_VOLTA && pascal_no_graphs)) {
             if (!graph->disable_due_to_gpu_arch && ggml_cuda_graph_debug_enabled()) {
                 GGML_LOG_DEBUG("%s: disabling CUDA graphs due to GPU architecture\n", __func__);
             }

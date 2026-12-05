@@ -1,4 +1,5 @@
 #include "fusion.cuh"
+#include "qwen4exp.cuh"
 #include "graph.cuh"
 #include "binbcast.cuh"
 #include "dsv4-hc.cuh"
@@ -1955,8 +1956,154 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
 }
 
 // try and fuse nodes and return the number of nodes to skip
+// fused op chains of the Qwen4 (qwen4exp) decode graph, see qwen4exp.cuh; GGML_CUDA_NO_QWEN4_FUSION=1 disables them
+static int ggml_cuda_try_fuse_qwen4(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static const bool disabled = getenv("GGML_CUDA_NO_QWEN4_FUSION") != nullptr;
+    if (disabled) {
+        return 0;
+    }
+    ggml_tensor ** nd   = cgraph->nodes + i;
+    ggml_tensor *  node = nd[0];
+
+    // shared expert gate: MUL_MAT(w [K, 1], x) -> SIGMOID -> MUL(shexp, gate) -> ADD(base, gated)
+    if (node->op == GGML_OP_MUL_MAT && node->ne[0] == 1 && i + 4 <= cgraph->n_nodes && !ggml_get_src_scale(node, 0)) {
+        const ggml_tensor * mm  = node;
+        const ggml_tensor * sig = nd[1];
+        const ggml_tensor * mul = nd[2];
+        ggml_tensor *       add = nd[3];
+        const ggml_tensor * w   = mm->src[0];
+        const ggml_tensor * x   = mm->src[1];
+        if (sig->op == GGML_OP_UNARY && ggml_get_unary_op(sig) == GGML_UNARY_OP_SIGMOID && sig->src[0] == mm &&
+            mul->op == GGML_OP_MUL && add->op == GGML_OP_ADD) {
+            const ggml_tensor * shexp = mul->src[0] == sig ? mul->src[1] : (mul->src[1] == sig ? mul->src[0] : nullptr);
+            const ggml_tensor * base  = add->src[0] == mul ? add->src[1] : (add->src[1] == mul ? add->src[0] : nullptr);
+            const int64_t K = w->ne[0];
+            const int64_t T = x->ne[1];
+            bool ok = shexp && base && shexp != sig && base != mul &&
+                w->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 && mm->type == GGML_TYPE_F32 && sig->type == GGML_TYPE_F32 &&
+                mul->type == GGML_TYPE_F32 && shexp->type == GGML_TYPE_F32 && base->type == GGML_TYPE_F32 && add->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(w) && ggml_nelements(w) == K && x->ne[0] == K && x->nb[0] == sizeof(float) &&
+                x->ne[2] == 1 && x->ne[3] == 1 && ggml_nelements(mm) == T && ggml_nelements(sig) == T &&
+                ggml_are_same_shape(shexp, add) && ggml_are_same_shape(base, add) && ggml_are_same_shape(mul, add) &&
+                add->ne[1] == T && add->ne[2] == 1 && add->ne[3] == 1 &&
+                shexp->nb[0] == sizeof(float) && base->nb[0] == sizeof(float) && add->nb[0] == sizeof(float) &&
+                K <= INT_MAX && add->ne[0] <= INT_MAX && T <= 65535;
+            if (ok) {
+                const int     idxs[] = { i, i + 1, i + 2, i + 3 };
+                const ggml_op ops[]  = { GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
+                const int     out    = i + 3;
+                // base may be the output in place (same element, same thread); nothing else may overlap it
+                ok = ggml_can_fuse_subgraph_ext(cgraph, idxs, 4, ops, &out, 1) &&
+                    !ggml_cuda_tensors_overlap(w, add) && !ggml_cuda_tensors_overlap(x, add) && !ggml_cuda_tensors_overlap(shexp, add) &&
+                    (!ggml_cuda_tensors_overlap(base, add) || (base->data == add->data && base->nb[1] == add->nb[1]));
+            }
+            if (ok) {
+                ggml_cuda_op_q4_shexp_gate(*cuda_ctx, w, x, shexp, base, add);
+                return 3;
+            }
+        }
+    }
+
+    // hyper-connection combine: SIGMOID(inject) -> SCALE -> DSV4_HC_POST, the 1/hc scale of inject applied earlier
+    if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID && i + 3 <= cgraph->n_nodes) {
+        const ggml_tensor * sc   = nd[1];
+        ggml_tensor *       post = nd[2];
+        if (sc->op == GGML_OP_SCALE && sc->src[0] == node && ggml_get_op_params_f32(sc, 1) == 0.0f &&
+            post->op == GGML_OP_DSV4_HC_POST && post->src[2] == sc &&
+            node->type == GGML_TYPE_F32 && sc->type == GGML_TYPE_F32 && node->src[0]->type == GGML_TYPE_F32 &&
+            ggml_are_same_shape(node->src[0], sc)) {
+            const int     idxs[] = { i, i + 1, i + 2 };
+            const ggml_op ops[]  = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+            const int     out    = i + 2;
+            if (ggml_can_fuse_subgraph_ext(cgraph, idxs, 3, ops, &out, 1) &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, &out, 1)) {
+                ggml_cuda_op_dsv4_hc_post(*cuda_ctx, post, nullptr, sc, node);
+                return 2;
+            }
+        }
+    }
+
+    // Gated DeltaNet conv: CONCAT(past, cur^T) -> VIEW(tail), VIEW(cell), CPY(tail -> cell) -> SSM_CONV -> SILU
+    if (node->op == GGML_OP_CONCAT && ggml_get_op_params_i32(node, 0) == 0 && i + 6 <= cgraph->n_nodes) {
+        const ggml_tensor * cc   = node;
+        const ggml_tensor * past = cc->src[0];
+        const ggml_tensor * xin  = cc->src[1];
+        const ggml_tensor * tail = nd[1];
+        ggml_tensor *       cell = nd[2];
+        ggml_tensor *       cpy  = nd[3];
+        const ggml_tensor * conv = nd[4];
+        ggml_tensor *       silu = nd[5];
+        if (cc->type != GGML_TYPE_F32 || cc->ne[3] != 1 || !ggml_is_contiguous(cc) || past->type != GGML_TYPE_F32 ||
+            past->nb[0] != sizeof(float) || xin->op != GGML_OP_TRANSPOSE) {
+            return 0;
+        }
+        const ggml_tensor * cur = xin->src[0];
+        const int64_t K1 = past->ne[0];
+        const int64_t C  = cc->ne[1];
+        const int64_t S  = cc->ne[2];
+        const int64_t Ts = cc->ne[0] - K1;
+        const ggml_tensor * w = conv->src[1];
+        const bool ok =
+            K1 >= 1 && K1 <= 3 && Ts >= 1 && Ts <= GGML_CUDA_Q4_CONV_MAX_TS && S <= 65535 &&
+            past->ne[1] == C && past->ne[2] == S &&
+            cur->type == GGML_TYPE_F32 && cur->nb[0] == sizeof(float) && cur->ne[0] == C && cur->ne[1] == Ts && cur->ne[2] == S &&
+            tail->op == GGML_OP_VIEW && tail->view_src == cc && tail->view_offs == (size_t) Ts*sizeof(float) &&
+            tail->ne[0] == K1 && tail->ne[1] == C && tail->ne[2] == S && tail->nb[1] == cc->nb[1] && tail->nb[2] == cc->nb[2] &&
+            cell->op == GGML_OP_VIEW && cell->type == GGML_TYPE_F32 && cell->nb[0] == sizeof(float) && cell->ne[0] == K1*C &&
+            ggml_nrows(cell) == S &&
+            cpy->op == GGML_OP_CPY && cpy->src[0] == tail && cpy->src[1] == cell &&
+            conv->op == GGML_OP_SSM_CONV && conv->src[0] == cc && w->type == GGML_TYPE_F32 && ggml_is_contiguous(w) &&
+            w->ne[0] == K1 + 1 && w->ne[1] == C &&
+            silu->op == GGML_OP_UNARY && ggml_get_unary_op(silu) == GGML_UNARY_OP_SILU && silu->src[0] == conv &&
+            silu->type == GGML_TYPE_F32 && silu->nb[0] == sizeof(float) && ggml_are_same_shape(silu, conv) &&
+            silu->ne[0] == C && silu->ne[1] == Ts && silu->ne[2] == S;
+        if (!ok) {
+            return 0;
+        }
+        // the cell is a view of the state outside the group
+        const int     idxs[] = { i, i + 1, i + 3, i + 4, i + 5 };
+        const ggml_op ops[]  = { GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_CPY, GGML_OP_SSM_CONV, GGML_OP_UNARY };
+        const int     outs[] = { i + 3, i + 5 };
+        if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 5, ops, outs, 2)) {
+            return 0;
+        }
+        // a thread reads the past of its channel before it stores the new state, so the state may be the past in place
+        // with the same layout; no other overlap
+        const bool past_is_cell = past->data == cell->data && past->nb[1] == (size_t) K1*sizeof(float) && past->nb[2] == cell->nb[1];
+        if (ggml_cuda_tensors_overlap(silu, past) || ggml_cuda_tensors_overlap(silu, cur) || ggml_cuda_tensors_overlap(silu, w) ||
+            ggml_cuda_tensors_overlap(silu, cell) || ggml_cuda_tensors_overlap(cell, cur) || ggml_cuda_tensors_overlap(cell, w) ||
+            (ggml_cuda_tensors_overlap(cell, past) && !past_is_cell)) {
+            return 0;
+        }
+        ggml_cuda_q4_conv_args args = {};
+        args.past     = (const float *) past->data;
+        args.past_s1  = past->nb[1]/sizeof(float);
+        args.past_s2  = past->nb[2]/sizeof(float);
+        args.cur      = (const float *) cur->data;
+        args.cur_s1   = cur->nb[1]/sizeof(float);
+        args.cur_s2   = cur->nb[2]/sizeof(float);
+        args.w        = (const float *) w->data;
+        args.state    = (float *) cell->data;
+        args.state_s1 = cell->nb[1]/sizeof(float);
+        args.dst      = (float *) silu->data;
+        args.dst_s1   = silu->nb[1]/sizeof(float);
+        args.dst_s2   = silu->nb[2]/sizeof(float);
+        args.C        = C;
+        args.K1       = K1;
+        args.Ts       = Ts;
+        args.S        = S;
+        ggml_cuda_op_q4_conv(*cuda_ctx, args);
+        return 5;
+    }
+
+    return 0;
+}
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
+        return n;
+    }
+    if (int n = ggml_cuda_try_fuse_qwen4(cuda_ctx, cgraph, i)) {
         return n;
     }
 

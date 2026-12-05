@@ -4895,6 +4895,112 @@ struct test_situ : public test_case {
     }
 };
 
+// Qwen4 shared expert gate: base + shexp * sigmoid(w . x)
+struct test_q4_shexp_gate : public test_case {
+    const int64_t E, K, T;
+    const bool in_place;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "Q4_SHEXP_GATE";
+    }
+    bool run_whole_graph() override { return true; }
+    std::string vars() override { return VARS_TO_STR4(E, K, T, in_place); }
+
+    test_q4_shexp_gate(int64_t E = 2048, int64_t K = 2048, int64_t T = 1, bool in_place = false) : E(E), K(K), T(T), in_place(in_place) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, T);
+        ggml_tensor * w     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, 1);
+        ggml_tensor * shexp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, T);
+        ggml_tensor * base  = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, T), 1.0f);
+        ggml_tensor * g     = ggml_sigmoid(ctx, ggml_mul_mat(ctx, w, x));
+        ggml_tensor * gated = ggml_mul(ctx, shexp, g);
+        ggml_tensor * out   = in_place ? ggml_add_inplace(ctx, base, gated) : ggml_add(ctx, base, gated);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+// Qwen4 hyper-connection combine: hc_post(block, residual, 2*sigmoid(view of the scaled down/inject rows))
+struct test_q4_hc_post_sig : public test_case {
+    const int64_t n_embd, hc, n_lo, T;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "Q4_HC_POST_SIG";
+    }
+    bool run_whole_graph() override { return true; }
+    std::string vars() override { return VARS_TO_STR4(n_embd, hc, n_lo, T); }
+
+    test_q4_hc_post_sig(int64_t n_embd = 2048, int64_t hc = 4, int64_t n_lo = 256, int64_t T = 1) : n_embd(n_embd), hc(hc), n_lo(n_lo), T(T) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * lo_inject = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_lo + hc, T), 0.25f);
+        ggml_tensor * inject    = ggml_view_2d(ctx, lo_inject, hc, T, lo_inject->nb[1], n_lo*sizeof(float));
+        ggml_tensor * block     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, T);
+        ggml_tensor * residual  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, T);
+        ggml_tensor * w         = ggml_scale(ctx, ggml_sigmoid(ctx, inject), 2.0f);
+        ggml_tensor * out       = ggml_dsv4_hc_post(ctx, block, residual, w, nullptr);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+// Qwen4 Gated DeltaNet conv: CONCAT(past, cur^T), the state store of the last K-1 columns, SSM_CONV, SILU.
+// cur is a row view of a wider projection; with in_place the past is read from the state cell it is stored to
+struct test_q4_conv : public test_case {
+    const int64_t C, Ts, S, K;
+    const bool    in_place;
+
+    std::vector<ggml_tensor *> verify;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "Q4_CONV";
+    }
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+    std::string vars() override { return VARS_TO_STR5(C, Ts, S, K, in_place); }
+
+    test_q4_conv(int64_t C = 8192, int64_t Ts = 1, int64_t S = 1, int64_t K = 4, bool in_place = true)
+        : C(C), Ts(Ts), S(S), K(K), in_place(in_place) {}
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op == GGML_OP_NONE && t->view_src == NULL) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        verify.clear();
+        const int64_t K1 = K - 1;
+        ggml_tensor * proj  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C + C/2, Ts, S);
+        ggml_tensor * cur   = ggml_view_3d(ctx, proj, C, Ts, S, proj->nb[1], proj->nb[2], 0);
+        ggml_tensor * w     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, C);
+        ggml_tensor * hist  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K1, C, S);
+        ggml_tensor * state = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K1*C, S);
+        ggml_set_name(state, "state");
+
+        ggml_tensor * past = in_place ? ggml_reshape_3d(ctx, state, K1, C, S) : hist;
+        ggml_tensor * x    = ggml_concat(ctx, past, ggml_transpose(ctx, cur), 0);
+        ggml_tensor * tail = ggml_view_3d(ctx, x, K1, C, S, x->nb[1], x->nb[2], Ts*sizeof(float));
+        ggml_tensor * cell = ggml_view_2d(ctx, state, K1*C, S, state->nb[1], 0);
+        ggml_tensor * st   = ggml_cpy(ctx, tail, cell);
+        if (gf) {
+            ggml_build_forward_expand(gf, st);
+        }
+        verify.push_back(st);
+
+        ggml_tensor * out = ggml_silu(ctx, ggml_ssm_conv(ctx, x, w));
+        ggml_set_name(out, "out");
+        verify.push_back(out);
+        return out;
+    }
+};
+
 // the row L2 clip of Inkling 2: [x*w ->] l2_norm(x, t)*t [-> *f with one f per token]
 struct test_l2_clip : public test_case {
     const std::array<int64_t, 4> ne;
@@ -12396,6 +12502,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_short_conv(256, 5, 2, 4, 0, true, K));
         test_cases.emplace_back(new test_short_conv(256, 3, 1, 0, 6, false, K));
     }
+    // Qwen4 decode fusions
+    for (int64_t T : {1, 2, 3}) {
+        test_cases.emplace_back(new test_q4_shexp_gate(2048, 2048, T, false));
+        test_cases.emplace_back(new test_q4_shexp_gate(1000, 300, T, true));
+        test_cases.emplace_back(new test_q4_hc_post_sig(2048, 4, 256, T));
+    }
+    for (int64_t Ts : {1, 2, 5}) {
+        for (int64_t S : {1, 2}) {
+            for (bool in_place : {true, false}) {
+                test_cases.emplace_back(new test_q4_conv(8192, Ts, S, 4, in_place));
+            }
+        }
+    }
+    test_cases.emplace_back(new test_q4_conv(100, 1, 1, 3, true));
     // past read in place from the state cell
     for (int64_t H : { 0, 8 }) {
         for (int64_t Ts : { 1, 3, 33 }) {

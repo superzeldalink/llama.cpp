@@ -447,6 +447,73 @@ static __global__ void mul_mat_vec_f(
     }
 }
 
+// small-K matrix-vector product (up to 8 dst columns, no ids, no fusion): one warp per row, nwarps rows per block.
+// The generic kernel gives every row its own block; with K <= ~1K each thread does only a few MADs and the
+// block-level reduction and scheduling dominate (e.g. 256 -> 8192 BF16 ran at ~96 GB/s on a P40).
+#ifndef MMVF_SMALLK_MAX_NCOLS
+#define MMVF_SMALLK_MAX_NCOLS 1024
+#endif
+
+template <typename T>
+static __device__ __forceinline__ float2 mmvf_smallk_load2(const T * x, const int col2) {
+    if constexpr (std::is_same_v<T, float>) {
+        return ((const float2 *) x)[col2];
+    } else if constexpr (std::is_same_v<T, half>) {
+        return __half22float2(((const half2 *) x)[col2]);
+    } else {
+        static_assert(std::is_same_v<T, nv_bfloat16>, "unsupported type");
+        const nv_bfloat16 * p = x + 2*col2;
+        return make_float2(ggml_cuda_cast<float>(p[0]), ggml_cuda_cast<float>(p[1]));
+    }
+}
+
+template <typename T, int ncols_dst, int nwarps>
+static __global__ void mul_mat_vec_f_smallk(
+        const T * __restrict__ x, const float * __restrict__ y, float * __restrict__ dst, const int ncols2, const int nrows,
+        const int stride_row, const int stride_col_y2, const int stride_col_dst, const uint3 channel_ratio, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
+        const uint3 sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+
+    ggml_cuda_pdl_sync();
+
+    const int row = blockIdx.x*nwarps + threadIdx.y;
+    if (row >= nrows) {
+        return;
+    }
+    const int channel_dst = blockIdx.y;
+    const int sample_dst  = blockIdx.z;
+    const int channel_x   = fastdiv((uint32_t) channel_dst, channel_ratio);
+    const int sample_x    = fastdiv((uint32_t) sample_dst,  sample_ratio);
+
+    x   += int64_t(sample_x)  *stride_sample_x   + int64_t(channel_x)  *stride_channel_x + int64_t(row)*stride_row;
+    y   += int64_t(sample_dst)*stride_sample_y   + int64_t(channel_dst)*stride_channel_y;
+    dst += int64_t(sample_dst)*stride_sample_dst + int64_t(channel_dst)*stride_channel_dst;
+
+    const float2 * y2 = (const float2 *) y;
+    float sumf[ncols_dst] = {0.0f};
+    for (int col2 = threadIdx.x; col2 < ncols2; col2 += warp_size) {
+        const float2 tmpx = mmvf_smallk_load2(x, col2);
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            const float2 tmpy = y2[j*stride_col_y2 + col2];
+            sumf[j] = fmaf(tmpx.x, tmpy.x, sumf[j]);
+            sumf[j] = fmaf(tmpx.y, tmpy.y, sumf[j]);
+        }
+    }
+
+    ggml_cuda_pdl_lc();
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+        sumf[j] = warp_reduce_sum<warp_size>(sumf[j]);
+    }
+    if (threadIdx.x == 0) {
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            dst[j*stride_col_dst + row] = sumf[j];
+        }
+    }
+}
+
 template<typename T, typename type_acc, int ncols_dst, int block_size, bool is_multi_token_id = false, typename T_y = float>
 static void mul_mat_vec_f_switch_fusion(
         const T * x, const T_y * y, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
@@ -499,6 +566,23 @@ void launch_mul_mat_vec_f_cuda(
 
     const int device = ggml_cuda_get_device();
     const int warp_size = ggml_cuda_info().devices[device].warp_size;
+
+    if constexpr (!is_multi_token_id && std::is_same_v<T_y, float> &&
+            (std::is_same_v<T, float> || std::is_same_v<T, half> || std::is_same_v<T, nv_bfloat16>)) {
+        static const bool smallk_enabled = getenv("GGML_CUDA_NO_MMVF_SMALLK") == nullptr;
+        const bool any_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
+            fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
+        if (smallk_enabled && ids == nullptr && !any_fusion && warp_size == 32 && ncols <= MMVF_SMALLK_MAX_NCOLS) {
+            constexpr int nwarps = 8;
+            const ggml_cuda_kernel_launch_params launch_params = {
+                dim3((nrows + nwarps - 1)/nwarps, nchannels_dst, nsamples_or_ntokens), dim3(32, nwarps, 1), 0, stream};
+            ggml_cuda_kernel_launch(mul_mat_vec_f_smallk<T, ncols_dst, nwarps>, launch_params,
+                x, y, dst, (int) (ncols/2), (int) nrows, (int) stride_row, (int) (stride_col_y/2), (int) stride_col_dst, channel_ratio_fd,
+                (int) stride_channel_x, (int) stride_channel_y, (int) stride_channel_dst,
+                sample_ratio_fd, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst);
+            return;
+        }
+    }
 
     int64_t block_size_best = warp_size;
     int64_t niter_best      = (ncols + 2*warp_size - 1) / (2*warp_size);

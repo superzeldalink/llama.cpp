@@ -1262,11 +1262,16 @@ static void mul_mat_vec_q_switch_ncols_dst(
         const bool is_nvidia_turing_plus  = GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_TURING;
         const bool is_nvidia_pascal_older = GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_VOLTA;
 
+        // Pascal uses its own small-K layout (one warp, MMVQ_PASCAL_SMALLK_RPB rows per block), where IQ4_XS gains
+        static const bool pascal_iq4_xs_small_k = getenv("GGML_CUDA_PASCAL_NO_IQ4XS_SMALLK") == nullptr;
+
         if (is_nvidia_turing_plus) {
             if (ncols_dst == 1 &&
                     std::find(iq_slow_turing.begin(), iq_slow_turing.end(), type) != iq_slow_turing.end()) {
                 use = false;
             }
+        } else if (pascal_iq4_xs_small_k && table_id == MMVQ_PARAMETERS_PASCAL_DP4A && type == GGML_TYPE_IQ4_XS) {
+            // keep use
         } else if ((ncols_dst == 1 && std::find(iq_slow_other.begin(), iq_slow_other.end(), type) != iq_slow_other.end()) ||
                 (is_nvidia_pascal_older && std::find(slow_pascal.begin(), slow_pascal.end(), type) != slow_pascal.end()) ||
                 GGML_CUDA_CC_IS_RDNA(cc)) {

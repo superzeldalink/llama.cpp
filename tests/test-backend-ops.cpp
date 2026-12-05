@@ -16757,6 +16757,25 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, false, 2048, n, 512));   // down exps
     }
 
+    // qwen4 Heretic IQ4_XS (synthetic0x) decode shapes: hc weights BF16, rest IQ4_XS; n=2 is the MTP verify step
+    for (int n : {1, 2}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16,   GGML_TYPE_F32, 260,  n, 8192, {1, 1}, {1, 1})); // hc_*_down_inject
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16,   GGML_TYPE_F32, 8192, n, 256,  {1, 1}, {1, 1})); // hc_*_up
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0,   GGML_TYPE_F32, 8192, n, 256,  {1, 1}, {1, 1})); // hc_*_up as q8_0
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16,   GGML_TYPE_F32, 64,   n, 2048, {1, 1}, {1, 1})); // ssm_beta_alpha
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,    GGML_TYPE_F32, 256,  n, 2048, {1, 1}, {1, 1})); // ffn_gate_inp
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_XS, GGML_TYPE_F32, 512,  n, 2048, {1, 1}, {1, 1})); // shexp gate/up
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_XS, GGML_TYPE_F32, 2048, n, 512,  {1, 1}, {1, 1})); // shexp down
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_XS, GGML_TYPE_F32, 2048, n, 4096, {1, 1}, {1, 1})); // ssm_out
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_XS, GGML_TYPE_F32, 256, 8, false, 2048, n, 512)); // down exps
+    }
+    // small-K float matvec sweep (mmvf small-K path)
+    for (ggml_type t : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        for (int k : {128, 512, 1024, 2048}) {
+            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 4096, 1, k, {1, 1}, {1, 1}));
+        }
+    }
+
     return test_cases;
 }
 

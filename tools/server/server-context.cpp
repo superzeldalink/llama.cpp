@@ -624,8 +624,8 @@ struct server_slot {
         }
 
         // per-request cap: only when a request asks for less than the server setting, so that the
-        // ngram speculators keep their own (longer) draft lengths by default
-        if (task->params.speculative.draft.n_max > 0 && task->params.speculative.draft.n_max < n_draft_max_server) {
+        // ngram speculators keep their own (longer) draft lengths by default; 0 disables speculation
+        if (task->params.speculative.draft.n_max >= 0 && task->params.speculative.draft.n_max < n_draft_max_server) {
             n_draft_max = std::min(n_draft_max, task->params.speculative.draft.n_max);
         }
 

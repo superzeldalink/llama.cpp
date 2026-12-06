@@ -15488,6 +15488,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 4096, 4, true, false, 8.0f, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
 
     // flash attention over a list of K/V rows per slice (unified KV cache)
+    // qwen4exp QSA decode: each token reads its own top-k cells of a q8_0 cache (vec kernel, also on Pascal)
+    for (int64_t n_slices : {1, 2, 3, 8}) {
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 16384, 2304, 1, n_slices, GGML_TYPE_Q8_0));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 16384, 2304, 1, 2, GGML_TYPE_Q8_0, true));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 257, 3, 2, GGML_TYPE_F16, true));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(64, 2, 1, 1000, 257, 256, 2, GGML_TYPE_F16, true));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 256, 8, 2, GGML_TYPE_BF16));

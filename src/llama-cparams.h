@@ -46,6 +46,8 @@ struct llama_cparams {
     bool auto_fhc;
     bool fused_top_k_mask;   // use fused top-k sparse attention mask
     bool auto_ftkm;
+    bool qsa_kv_rows;        // qwen4exp QSA decode reads only the selected K/V rows (ggml_flash_attn_ext_rows)
+    bool auto_fqkr;
     bool fused_kv_rows;      // unified cache: attend to the cells of each sequence only (ggml_flash_attn_ext_rows)
     bool auto_fkvr;
     bool no_perf;

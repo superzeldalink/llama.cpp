@@ -315,6 +315,14 @@ llama_context::llama_context(
     cparams.fused_top_k_mask = true;
     cparams.auto_ftkm        = hparams.indexer_top_k > 0;
 
+    // QSA decode over the selected K/V rows, see qwen4exp build_layer_attn; LLAMA_QSA_ROWS_DISABLE=1 keeps the dense mask
+    cparams.qsa_kv_rows = hparams.indexer_top_k > 0;
+    if (cparams.qsa_kv_rows && getenv("LLAMA_QSA_ROWS_DISABLE")) {
+        LLAMA_LOG_INFO("%s: LLAMA_QSA_ROWS_DISABLE set, QSA attends with the dense mask\n", __func__);
+        cparams.qsa_kv_rows = false;
+    }
+    cparams.auto_fqkr = cparams.qsa_kv_rows;
+
     // with causal attention, the batch size is limited by the context size
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
 
@@ -715,6 +723,14 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         LLAMA_LOG_INFO("%s: resolving fused top-k mask support:\n", func);
         resolve(llm_fused_op_top_k_mask_probe, cparams.fused_top_k_mask);
         cparams.auto_ftkm = false;
+    }
+
+    // the QSA decode is the only kv_rows user of the qwen4exp graph, so the kv_rows probe checks it
+    if (cparams.auto_fqkr) {
+        cparams.qsa_kv_rows = cparams.flash_attn;
+        LLAMA_LOG_INFO("%s: resolving QSA K/V rows support:\n", func);
+        resolve(llm_fused_op_flash_attn_kv_rows_probe, cparams.qsa_kv_rows);
+        cparams.auto_fqkr = false;
     }
 }
 

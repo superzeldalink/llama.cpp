@@ -16882,6 +16882,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16,   GGML_TYPE_F32, 260,  n, 8192, {1, 1}, {1, 1})); // hc_*_down_inject
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16,   GGML_TYPE_F32, 8192, n, 256,  {1, 1}, {1, 1})); // hc_*_up
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0,   GGML_TYPE_F32, 8192, n, 256,  {1, 1}, {1, 1})); // hc_*_up as q8_0
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0,   GGML_TYPE_F32, 260,  n, 8192, {1, 1}, {1, 1})); // hc_*_down_inject as q8_0
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16,   GGML_TYPE_F32, 512,  n, 2048, {1, 1}, {1, 1})); // indexer q_proj
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0,   GGML_TYPE_F32, 512,  n, 2048, {1, 1}, {1, 1})); // indexer q_proj as q8_0
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0,   GGML_TYPE_F32, 64,   n, 2048, {1, 1}, {1, 1})); // ssm_beta_alpha as q8_0
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16,   GGML_TYPE_F32, 64,   n, 2048, {1, 1}, {1, 1})); // ssm_beta_alpha
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,    GGML_TYPE_F32, 256,  n, 2048, {1, 1}, {1, 1})); // ffn_gate_inp
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_XS, GGML_TYPE_F32, 512,  n, 2048, {1, 1}, {1, 1})); // shexp gate/up

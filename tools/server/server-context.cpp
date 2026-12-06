@@ -324,6 +324,7 @@ struct server_slot {
 
     // generation props
     int32_t n_ctx   = 0;  // context size per slot
+    int32_t n_draft_max_server = 0; // --spec-draft-n-max
     int32_t n_keep  = 0;
     int32_t i_batch = -1;
 
@@ -622,8 +623,9 @@ struct server_slot {
             n_draft_max = std::min(n_draft_max, n_remaining() - 1);
         }
 
-        // per-request cap (speculative.n_max in the request, defaults to the server setting)
-        if (task->params.speculative.draft.n_max > 0) {
+        // per-request cap: only when a request asks for less than the server setting, so that the
+        // ngram speculators keep their own (longer) draft lengths by default
+        if (task->params.speculative.draft.n_max > 0 && task->params.speculative.draft.n_max < n_draft_max_server) {
             n_draft_max = std::min(n_draft_max, task->params.speculative.draft.n_max);
         }
 
@@ -1571,6 +1573,7 @@ private:
             slot.mem.init(ctx_tgt, ctx_dft);
             slot.spec    = spec.get();
             slot.n_ctx   = n_ctx_slot();
+            slot.n_draft_max_server = params_base.speculative.draft.n_max;
 
             slot.mctx                   = mctx;
             slot.prompt.tokens.has_mtmd = mctx != nullptr;

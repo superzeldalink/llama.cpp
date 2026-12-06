@@ -673,7 +673,21 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    // the draft only needs a good guess: score the first n_draft_vocab token ids (the BPE vocab is roughly
+    // ordered by frequency) and give the rest a very low logit, which reads a fraction of the output head
+    static const int64_t n_draft_vocab = [] {
+        const char * e = getenv("LLAMA_MTP_DRAFT_VOCAB");
+        return e ? (int64_t) atoll(e) : (int64_t) 0;
+    }();
+    const int64_t n_vocab_out = model.output->ne[1];
+    if (n_draft_vocab > 0 && n_draft_vocab < n_vocab_out) {
+        ggml_tensor * head = ggml_view_2d(ctx0, model.output, model.output->ne[0], n_draft_vocab, model.output->nb[1], 0);
+        cur = ggml_mul_mat(ctx0, head, cur); // [n_draft_vocab, n_outputs]
+        ggml_tensor * rest = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_vocab_out - n_draft_vocab, cur->ne[1]), -1e30f);
+        cur = ggml_concat(ctx0, cur, rest, 0);
+    } else {
+        cur = build_lora_mm(model.output, cur);
+    }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
@@ -1087,12 +1101,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     // indexer reads the same block input as q/k/v; no cache or no ratio means dense
     const bool qsa = inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0;
 
-    // decode (a few tokens, a cache much longer than the selection): attend over the selected rows only
+    // attend over the selected rows only when that reads less than the dense path:
+    // decode (a few tokens): the selections together are shorter than the cache, the dense kernel shares each K/V row
+    // prefill (a ubatch): the dense tile kernel computes every query against every cell, so a long cache is enough
     // the selection is n_sel <= top_k + kpool - 1 rows per token, padded to the 256-row stride of the kernels
+    // prefill over rows is as fast as the dense mask on a P40 but drops the [n_kv, n_tokens] mask (2.2 GB at 384K)
+    static const int64_t qsa_prefill_min_kv = [] {
+        const char * e = getenv("LLAMA_QSA_ROWS_PREFILL_MIN_KV");
+        return e ? (int64_t) atoll(e) : (int64_t) 8192;
+    }();
     bool qsa_rows = false;
-    if (qsa && cparams.qsa_kv_rows && n_tokens <= 64) {
+    if (qsa && cparams.qsa_kv_rows) {
         const int64_t n_rows = GGML_PAD(inp_kpool->n_sel, 256);
-        qsa_rows = n_rows*n_tokens <= (int64_t) inp_kpool->n_kv && inp->mctx->get_k(ctx0, il)->ne[3] == 1;
+        const int64_t n_kv   = inp_kpool->n_kv;
+        const bool decode  = n_tokens <= 64 && n_rows*n_tokens <= n_kv;
+        const bool prefill = n_tokens >  64 && qsa_prefill_min_kv > 0 && n_kv >= std::max(qsa_prefill_min_kv, 2*n_rows);
+        qsa_rows = (decode || prefill) && inp->mctx->get_k(ctx0, il)->ne[3] == 1;
     }
 
     ggml_tensor * kv_rows = nullptr;

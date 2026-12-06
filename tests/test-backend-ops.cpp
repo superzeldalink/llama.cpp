@@ -12659,6 +12659,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_get_rows(type,     256,   80000, 70000,   2,   1, false));
         test_cases.emplace_back(new test_get_rows(type,     256,   5,         4, 700, 100, false));
     }
+    // short rows (one thread per element)
+    for (int n : {1, 3, 4, 16}) {
+        test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, n, 2304, 2304, 64, 1, false));
+        test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, n,  700,  300,  3, 2, true));
+    }
 
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 1, 8, 2, 1, 1, false));
     for (ggml_type type : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
@@ -15492,6 +15497,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t n_slices : {1, 2, 3, 8}) {
         test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 16384, 2304, 1, n_slices, GGML_TYPE_Q8_0));
     }
+    // qwen4exp QSA prefill: one slice per token of a ubatch (tile kernel on GPUs without tensor cores)
+    for (int64_t n_slices : {33, 64, 512}) {
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 16384, 2304, 1, n_slices, GGML_TYPE_Q8_0));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 16384, 2304, 1, 64, GGML_TYPE_Q8_0, true));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 4,  4096,  512, 1, 96, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(64,  2, 1,  4096,  512, 1, 40, GGML_TYPE_Q8_0));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 16384, 2304, 1, 2, GGML_TYPE_Q8_0, true));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 257, 3, 2, GGML_TYPE_F16, true));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(64, 2, 1, 1000, 257, 256, 2, GGML_TYPE_F16, true));

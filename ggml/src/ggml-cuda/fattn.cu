@@ -779,6 +779,14 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         const bool vec_rows = n_kv % FATTN_KQ_STRIDE == 0 &&
             (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) && K->type != GGML_TYPE_F32 && V->type != GGML_TYPE_F32 &&
             Q->ne[1] == 1 && logit_softcap == 0.0f && ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
+        // many slices (e.g. a qwen4exp QSA prefill ubatch): the vec kernel reads each row once per Q head,
+        // the tile kernel once per K/V head, after converting the cache to f16
+        const bool tile_rows = !turing_mma_available(cc) && Q->ne[1] == 1 && Q->ne[3] > 32 && logit_softcap == 0.0f &&
+            gqa_opt_applies && K->ne[1] % FATTN_KQ_STRIDE == 0 && K->ne[0] == V->ne[0] &&
+            (K->ne[0] == 64 || K->ne[0] == 128 || K->ne[0] == 256);
+        if (tile_rows) {
+            return BEST_FATTN_KERNEL_TILE;
+        }
         if (vec_rows) {
             return BEST_FATTN_KERNEL_VEC;
         }
